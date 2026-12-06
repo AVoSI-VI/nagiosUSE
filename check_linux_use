@@ -1,0 +1,380 @@
+#!/bin/bash
+# Lightweight USE-method check for Nagios.
+# uptime, vmstat, mpstat -P ALL, free, iostat -xmdz, sar -n DEV/EDEV/TCP/ETCP
+#
+# Two samples, one second apart, so the result is an interval delta.
+# The since-boot line that vmstat and iostat print first is never reported.
+# Does not run top, strace, tcpdump, perf, or iotop.
+#
+# Usage:
+#   check_linux_use -m cpu|mem|disk|net|tcp [thresholds]
+#
+# Exit: 0 OK, 1 WARNING, 2 CRITICAL, 3 UNKNOWN
+#
+# Nagios command examples (pair filesystem capacity with stock check_disk and check_swap):
+#   command_line $USER1$/check_linux_use -m cpu
+#   command_line $USER1$/check_linux_use -m mem
+#   command_line $USER1$/check_linux_use -m disk
+#   command_line $USER1$/check_linux_use -m net -w 1,70,10000 -c 50,90,10000
+#   command_line $USER1$/check_linux_use -m tcp
+# The net warn/crit third field is link speed in megabits, used like nicstat %util.
+
+set -u
+
+MODE=""
+INTERVAL=1
+WARN=""
+CRIT=""
+
+usage() {
+    echo "UNKNOWN: usage: $0 -m cpu|mem|disk|net|tcp [-i seconds] [-w warn] [-c crit]"
+    exit 3
+}
+
+while getopts "m:i:w:c:h" opt; do
+    case "$opt" in
+        m) MODE=$OPTARG ;;
+        i) INTERVAL=$OPTARG ;;
+        w) WARN=$OPTARG ;;
+        c) CRIT=$OPTARG ;;
+        *) usage ;;
+    esac
+done
+
+case "$MODE" in
+    cpu|mem|disk|net|tcp) ;;
+    *) usage ;;
+esac
+
+if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || [[ "$INTERVAL" -lt 1 ]]; then
+    echo "UNKNOWN: interval must be a positive integer"
+    exit 3
+fi
+
+ncpu=$(getconf _NPROCESSORS_ONLN 2>/dev/null || grep -c '^processor' /proc/cpuinfo)
+
+sample() {
+    awk -v ncpu="$ncpu" '
+    function dev_ok(name) {
+        return name ~ /^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|hd[a-z]+|nvme[0-9]+n[0-9]+|mmcblk[0-9]+)$/
+    }
+    BEGIN { section = "stat" }
+    /^---DISK---$/ { section = "disk"; next }
+    /^---NET---$/  { section = "net"; next }
+    /^---SNMP---$/ { section = "snmp"; next }
+    /^---VM---$/   { section = "vm"; next }
+    /^---MEM---$/  { section = "mem"; next }
+    section == "stat" && /^cpu / {
+        idle = $5 + $6
+        total = 0
+        for (i = 2; i <= NF; i++) total += $i
+        print "cpu_idle", idle
+        print "cpu_total", total
+        print "cpu_iowait", $6
+        print "cpu_steal", $9
+        next
+    }
+    section == "stat" && /^cpu[0-9]+ / {
+        idle = $5 + $6
+        total = 0
+        for (i = 2; i <= NF; i++) total += $i
+        print "pcpu", $1, idle, total
+        next
+    }
+    section == "stat" && /^procs_running / { print "running", $2; next }
+    section == "stat" && /^procs_blocked / { print "blocked", $2; next }
+    section == "disk" && dev_ok($3) {
+        # rd_ios rd_sectors rd_ticks wr_ios wr_sectors wr_ticks io_ticks time_in_queue
+        print "disk", $3, $4, $6, $7, $8, $10, $11, $13, $14
+        next
+    }
+    section == "net" && $1 ~ /:$/ {
+        name = $1
+        gsub(/:/, "", name)
+        if (name == "lo" || name ~ /^(veth|br-|docker|virbr|bridge|vnet|tap|tun)/) next
+        # bytes packets errs drop fifo  (rx then tx)
+        print "net", name, $2, $3, $4, $5, $6, $10, $11, $12, $13, $14
+        next
+    }
+    section == "snmp" && NF >= 12 {
+        # header is skipped by the sampler; this is the Tcp value row
+        # fields: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens
+        # AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts
+        print "tcp", $9, $10, $11, $12, $13
+        next
+    }
+    section == "vm" { print $1, $2; next }
+    section == "mem" {
+        key = $1
+        gsub(/:/, "", key)
+        print key, $2
+        next
+    }
+    ' 
+}
+
+read_sample() {
+    {
+        cat /proc/stat
+        echo '---DISK---'
+        cat /proc/diskstats
+        echo '---NET---'
+        cat /proc/net/dev
+        echo '---SNMP---'
+        awk '/^Tcp: /{c++; if (c==2) {print; exit}}' /proc/net/snmp
+        echo '---VM---'
+        awk '/^(pswpin|pswpout) /{print}' /proc/vmstat
+        echo '---MEM---'
+        awk '/^(MemTotal|MemAvailable|MemFree|Buffers|Cached|SwapTotal|SwapFree):/{print}' /proc/meminfo
+    } | sample
+}
+
+f1=$(mktemp)
+f2=$(mktemp)
+trap 'rm -f "$f1" "$f2"' EXIT
+
+read_sample > "$f1" || { echo "UNKNOWN: failed to read /proc"; exit 3; }
+sleep "$INTERVAL"
+read_sample > "$f2" || { echo "UNKNOWN: failed to read /proc"; exit 3; }
+
+val() { awk -v k="$1" '$1==k {print $2; exit}' "$2"; }
+
+status=0
+raise() { [[ $1 -gt $status ]] && status=$1; }
+
+perf=""
+addperf() { perf="${perf}${perf:+ }$1"; }
+
+case "$MODE" in
+cpu)
+    # Defaults: busy% warn/crit, iowait% warn/crit, steal% warn/crit
+    # -w 90,20,10   -c 98,50,25
+    IFS=',' read -r w_busy w_io w_steal <<< "${WARN:-90,20,10}"
+    IFS=',' read -r c_busy c_io c_steal <<< "${CRIT:-98,50,25}"
+
+    idle1=$(val cpu_idle "$f1"); tot1=$(val cpu_total "$f1")
+    idle2=$(val cpu_idle "$f2"); tot2=$(val cpu_total "$f2")
+    io1=$(val cpu_iowait "$f1"); io2=$(val cpu_iowait "$f2")
+    st1=$(val cpu_steal "$f1"); st2=$(val cpu_steal "$f2")
+    dt=$((tot2 - tot1))
+    [[ $dt -le 0 ]] && { echo "UNKNOWN: no CPU time elapsed"; exit 3; }
+    busy=$(awk -v d="$dt" -v a="$idle1" -v b="$idle2" 'BEGIN{printf "%.1f", (1 - (b-a)/d)*100}')
+    iowait=$(awk -v d="$dt" -v a="$io1" -v b="$io2" 'BEGIN{printf "%.1f", ((b-a)/d)*100}')
+    steal=$(awk -v d="$dt" -v a="$st1" -v b="$st2" 'BEGIN{printf "%.1f", ((b-a)/d)*100}')
+    running=$(val running "$f2")
+    blocked=$(val blocked "$f2")
+    load1=$(awk '{print $1}' /proc/loadavg)
+
+    # Hottest CPU, same window. mpstat -P ALL balance check.
+    hot=$(awk '
+        NR==FNR && $1=="pcpu" { idle1[$2]=$3; tot1[$2]=$4; next }
+        $1=="pcpu" && ($4 - tot1[$2]) > 0 {
+            b = (1 - ($3 - idle1[$2]) / ($4 - tot1[$2])) * 100
+            if (b > max) max = b
+        }
+        END { printf "%.1f", max+0 }
+    ' "$f1" "$f2")
+
+    msg="cpu busy ${busy}% (warn ${w_busy}/crit ${c_busy}), iowait ${iowait}%, steal ${steal}%, runnable ${running}/${ncpu}, blocked ${blocked}, load1 ${load1}, hottest cpu ${hot}%"
+    awk -v b="$busy" -v w="$w_busy" -v c="$c_busy" 'BEGIN{exit !(b+0 >= c+0)}' && raise 2
+    awk -v b="$busy" -v w="$w_busy" -v c="$c_busy" 'BEGIN{exit !(b+0 >= w+0 && b+0 < c+0)}' && raise 1
+    awk -v b="$iowait" -v c="$c_io" 'BEGIN{exit !(b+0 >= c+0)}' && raise 2
+    awk -v b="$iowait" -v w="$w_io" -v c="$c_io" 'BEGIN{exit !(b+0 >= w+0 && b+0 < c+0)}' && raise 1
+    awk -v b="$steal" -v c="$c_steal" 'BEGIN{exit !(b+0 >= c+0)}' && raise 2
+    awk -v b="$steal" -v w="$w_steal" -v c="$c_steal" 'BEGIN{exit !(b+0 >= w+0 && b+0 < c+0)}' && raise 1
+    # Saturation: more runnable tasks than CPUs (vmstat "r").
+    [[ "$running" -gt $((ncpu * 2)) ]] && raise 2
+    [[ "$running" -gt "$ncpu" && "$running" -le $((ncpu * 2)) ]] && raise 1
+
+    addperf "busy=${busy}%;${w_busy};${c_busy};0;100"
+    addperf "iowait=${iowait}%;${w_io};${c_io};0;100"
+    addperf "steal=${steal}%;${w_steal};${c_steal};0;100"
+    addperf "runnable=${running};;;0;${ncpu}"
+    addperf "blocked=${blocked};;;0;"
+    addperf "load1=${load1};;;0;"
+    addperf "hotcpu=${hot}%;90;100;0;100"
+    ;;
+
+mem)
+    # -w available% , swap-pages/s     -c available% , swap-pages/s
+    IFS=',' read -r w_avail w_swap <<< "${WARN:-10,1}"
+    IFS=',' read -r c_avail c_swap <<< "${CRIT:-5,100}"
+
+    total=$(val MemTotal "$f2")
+    avail=$(val MemAvailable "$f2")
+    if [[ -z "$avail" ]]; then
+        freek=$(val MemFree "$f2")
+        buffers=$(val Buffers "$f2")
+        cached=$(val Cached "$f2")
+        avail=$(( ${freek:-0} + ${buffers:-0} + ${cached:-0} ))
+    fi
+    swapt=$(val SwapTotal "$f2")
+    swapf=$(val SwapFree "$f2")
+    pin1=$(val pswpin "$f1"); pin2=$(val pswpin "$f2")
+    pout1=$(val pswpout "$f1"); pout2=$(val pswpout "$f2")
+    avail_pct=$(awk -v a="$avail" -v t="$total" 'BEGIN{printf "%.1f", (t>0)?(a/t)*100:0}')
+    swap_pct=$(awk -v u="$((swapt - swapf))" -v t="$swapt" 'BEGIN{printf "%.1f", (t>0)?(u/t)*100:0}')
+    swap_rate=$(awk -v i="$INTERVAL" -v a="$pin1" -v b="$pin2" -v c="$pout1" -v d="$pout2" \
+        'BEGIN{printf "%.1f", ((b-a)+(d-c))/i}')
+
+    msg="available ${avail_pct}% of RAM, swap used ${swap_pct}%, swap in+out ${swap_rate} pages/s"
+    awk -v a="$avail_pct" -v c="$c_avail" 'BEGIN{exit !(a+0 <= c+0)}' && raise 2
+    awk -v a="$avail_pct" -v w="$w_avail" -v c="$c_avail" 'BEGIN{exit !(a+0 <= w+0 && a+0 > c+0)}' && raise 1
+    awk -v r="$swap_rate" -v c="$c_swap" 'BEGIN{exit !(r+0 >= c+0)}' && raise 2
+    awk -v r="$swap_rate" -v w="$w_swap" -v c="$c_swap" 'BEGIN{exit !(r+0 >= w+0 && r+0 < c+0)}' && raise 1
+
+    addperf "available=${avail_pct}%;${w_avail};${c_avail};0;100"
+    addperf "swap_used=${swap_pct}%;;;0;100"
+    addperf "swap_pages=${swap_rate};${w_swap};${c_swap};0;"
+    ;;
+
+disk)
+    # -w await_ms,util%   -c await_ms,util%
+    # util% is applied only when /sys/block/<dev>/queue/rotational is 1
+    # (Gregg: rotational disks hurt past ~60%, clearly past 80%; SSD queueing shows up in await).
+    IFS=',' read -r w_await w_util <<< "${WARN:-20,60}"
+    IFS=',' read -r c_await c_util <<< "${CRIT:-100,80}"
+
+    worst_name=""
+    worst_await=0
+    summary=""
+    while read -r name await util rps wps aqu; do
+        [[ -z "$name" ]] && continue
+        summary="${summary}${summary:+; }${name} await=${await}ms util=${util}% r/s=${rps} w/s=${wps} aqu=${aqu}"
+        addperf "${name}_await=${await}ms;${w_await};${c_await};0;"
+        addperf "${name}_util=${util}%;;;0;100"
+        addperf "${name}_rs=${rps};;;;"
+        addperf "${name}_ws=${wps};;;;"
+        rot=0
+        [[ -r /sys/block/$name/queue/rotational ]] && rot=$(cat /sys/block/$name/queue/rotational)
+        awk -v a="$await" -v c="$c_await" 'BEGIN{exit !(a+0 >= c+0)}' && raise 2
+        awk -v a="$await" -v w="$w_await" -v c="$c_await" 'BEGIN{exit !(a+0 >= w+0 && a+0 < c+0)}' && raise 1
+        if [[ "$rot" == 1 ]]; then
+            awk -v u="$util" -v c="$c_util" 'BEGIN{exit !(u+0 >= c+0)}' && raise 2
+            awk -v u="$util" -v w="$w_util" -v c="$c_util" 'BEGIN{exit !(u+0 >= w+0 && u+0 < c+0)}' && raise 1
+        fi
+        awk -v a="$await" -v b="$worst_await" 'BEGIN{exit !(a+0 > b+0)}' && { worst_await=$await; worst_name=$name; }
+    done < <(awk -v sec="$INTERVAL" '
+        NR==FNR && $1=="disk" {
+            rd[$2]=$3; rs[$2]=$4; rt[$2]=$5; wr[$2]=$6; ws[$2]=$7; wt[$2]=$8; io[$2]=$9; tq[$2]=$10
+            next
+        }
+        $1=="disk" {
+            n=$2
+            d_ios = ($3+ $6) - (rd[n]+wr[n])
+            d_wait = ($5+$8) - (rt[n]+wt[n])
+            d_io = $9 - io[n]
+            d_q = $10 - tq[n]
+            d_r = $3 - rd[n]
+            d_w = $6 - wr[n]
+            await = (d_ios>0) ? d_wait/d_ios : 0
+            util = (d_io/(sec*10))
+            if (util>100) util=100
+            if (util<0) util=0
+            rps = d_r/sec
+            wps = d_w/sec
+            aqu = d_q/(sec*1000)
+            printf "%s %.2f %.1f %.1f %.1f %.2f\n", n, await, util, rps, wps, aqu
+        }
+    ' "$f1" "$f2")
+
+    [[ -z "$summary" ]] && { echo "UNKNOWN: no block devices matched"; exit 3; }
+    msg="worst ${worst_name} await ${worst_await}ms | ${summary}"
+    # perf already added; message pipe is added at the end, so keep summary in msg only
+    # Rebuild msg shorter for Nagios (first 200 chars of device list is enough).
+    msg="disks: ${summary}"
+    ;;
+
+net)
+    # -w err+drop per sec    -c err+drop per sec
+    # Optional third field is link megabits for %util (nicstat). 0 = do not alert on util.
+    w_err=${WARN:-1}
+    c_err=${CRIT:-50}
+    w_util=70
+    c_util=90
+    link_mbps=0
+    if [[ "$WARN" == *,* ]]; then
+        IFS=',' read -r w_err w_util link_mbps <<< "$WARN"
+    fi
+    if [[ "$CRIT" == *,* ]]; then
+        IFS=',' read -r c_err c_util _ <<< "$CRIT"
+    fi
+
+    summary=""
+    while read -r name rx_B tx_B faults; do
+        [[ -z "$name" ]] && continue
+        summary="${summary}${summary:+; }${name} rx=${rx_B}B/s tx=${tx_B}B/s faults=${faults}/s"
+        addperf "${name}_rx=${rx_B}B;;;;"
+        addperf "${name}_tx=${tx_B}B;;;;"
+        addperf "${name}_faults=${faults};${w_err};${c_err};0;"
+        awk -v f="$faults" -v c="$c_err" 'BEGIN{exit !(f+0 >= c+0)}' && raise 2
+        awk -v f="$faults" -v w="$w_err" -v c="$c_err" 'BEGIN{exit !(f+0 >= w+0 && f+0 < c+0)}' && raise 1
+        if [[ "$link_mbps" != 0 ]]; then
+            util=$(awk -v rx="$rx_B" -v tx="$tx_B" -v mb="$link_mbps" 'BEGIN{
+                u = ((rx+tx)*8) / (mb*1000000) * 100
+                if (u>100) u=100
+                printf "%.1f", u
+            }')
+            addperf "${name}_util=${util}%;${w_util};${c_util};0;100"
+            awk -v u="$util" -v c="$c_util" 'BEGIN{exit !(u+0 >= c+0)}' && raise 2
+            awk -v u="$util" -v w="$w_util" -v c="$c_util" 'BEGIN{exit !(u+0 >= w+0 && u+0 < c+0)}' && raise 1
+        fi
+    done < <(awk -v sec="$INTERVAL" '
+        NR==FNR && $1=="net" {
+            rxb[$2]=$3; txb[$2]=$8
+            # rx_errs rx_drop rx_fifo tx_errs tx_drop tx_fifo
+            fault[$2]=$5+$6+$7+$10+$11+$12
+            next
+        }
+        $1=="net" {
+            n=$2
+            printf "%s %.0f %.0f %.2f\n", n, ($3-rxb[n])/sec, ($8-txb[n])/sec, (($5+$6+$7+$10+$11+$12)-fault[n])/sec
+        }
+    ' "$f1" "$f2")
+
+    [[ -z "$summary" ]] && { echo "UNKNOWN: no interfaces in /proc/net/dev"; exit 3; }
+    msg="net faults are rx/tx errs+drops: ${summary}"
+    ;;
+
+tcp)
+    # -w retrans% of outsegs    -c retrans%
+    w_ret=${WARN:-1}
+    c_ret=${CRIT:-5}
+    out1=$(awk '$1=="tcp"{print $4}' "$f1")
+    out2=$(awk '$1=="tcp"{print $4}' "$f2")
+    re1=$(awk '$1=="tcp"{print $5}' "$f1")
+    re2=$(awk '$1=="tcp"{print $5}' "$f2")
+    estab=$(awk '$1=="tcp"{print $2}' "$f2")
+    inerr1=$(awk '$1=="tcp"{print $6}' "$f1")
+    inerr2=$(awk '$1=="tcp"{print $6}' "$f2")
+    dout=$((out2 - out1))
+    dret=$((re2 - re1))
+    derr=$((inerr2 - inerr1))
+    if [[ $dout -gt 0 ]]; then
+        ratio=$(awk -v r="$dret" -v o="$dout" 'BEGIN{printf "%.2f", (r/o)*100}')
+    else
+        ratio=0
+    fi
+    # A 1s window with a handful of segments makes one retransmit look like 100%.
+    # Match sar -n ETCP only once there is enough outbound traffic to form a ratio.
+    if [[ $dout -ge 100 ]]; then
+        msg="tcp retrans ${ratio}% (${dret}/${dout} segs), inerrs +${derr}, estab ${estab}"
+    else
+        msg="tcp retrans ${dret} segs / ${dout} out (ratio skipped, need 100 out segs), inerrs +${derr}, estab ${estab}"
+    fi
+    if [[ $dout -ge 100 ]]; then
+        awk -v r="$ratio" -v c="$c_ret" 'BEGIN{exit !(r+0 >= c+0)}' && raise 2
+        awk -v r="$ratio" -v w="$w_ret" -v c="$c_ret" 'BEGIN{exit !(r+0 >= w+0 && r+0 < c+0)}' && raise 1
+    fi
+    [[ "$derr" -gt 0 ]] && raise 1
+    addperf "retrans=${ratio}%;${w_ret};${c_ret};0;100"
+    addperf "retrans_segs=${dret};;;0;"
+    addperf "outsegs=${dout};;;0;"
+    addperf "inerrs=${derr};;;0;"
+    addperf "estab=${estab};;;0;"
+    ;;
+esac
+
+label=(OK WARNING CRITICAL UNKNOWN)
+echo "${label[$status]}: ${msg} | ${perf}"
+exit "$status"
